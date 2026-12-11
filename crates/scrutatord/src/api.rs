@@ -76,6 +76,9 @@ struct DirReq {
 }
 
 async fn cdp_points(State(app): S, Json(r): Json<DirReq>) -> ApiResult<Json<Value>> {
+    if !r.dir.is_absolute() {
+        return Err(ApiError::bad_request("dir must be absolute"));
+    }
     Ok(Json(source::points(&app.cfg, &r.dir).await?))
 }
 
@@ -97,6 +100,9 @@ fn check_snap(snap: &Option<String>) -> ApiResult<()> {
 }
 
 async fn cdp_resolve(State(app): S, Json(r): Json<ResolveReq>) -> ApiResult<Json<Value>> {
+    if !r.dir.is_absolute() {
+        return Err(ApiError::bad_request("dir must be absolute"));
+    }
     check_snap(&r.snap)?;
     let res = source::resolve(&app.cfg, &r.dir, &r.point).await?;
     Ok(Json(json!({ "seq": res.seq, "time_ns": res.time_ns, "snap": "exact" })))
@@ -135,7 +141,7 @@ async fn open(State(app): S, h: HeaderMap, Json(b): Json<OpenBody>) -> ApiResult
 }
 
 async fn list_sessions(State(app): S) -> Json<Value> {
-    let v: Vec<_> = app.sessions.lock().unwrap().values().map(|s| s.view()).collect();
+    let v: Vec<_> = app.sessions.lock().unwrap_or_else(|e| e.into_inner()).values().map(|s| s.view()).collect();
     Json(serde_json::to_value(v).unwrap_or_default())
 }
 
@@ -159,7 +165,7 @@ async fn seek(State(app): S, h: HeaderMap, Path(id): Path<String>, Json(b): Json
     check_snap(&b.snap)?;
     let s = session(&app, &id)?;
     // 损坏的会话也允许 seek（它会重起工作进程），只拒绝被任务占用的
-    let job = s.meta.lock().unwrap().job.clone();
+    let job = s.meta.lock().unwrap_or_else(|e| e.into_inner()).job.clone();
     if let Some(j) = job {
         return Err(ApiError::busy(format!("session is used by job {j}")));
     }
@@ -303,7 +309,10 @@ async fn create_download(State(app): S, h: HeaderMap, Path(id): Path<String>, Js
 async fn fetch_download(State(app): S, Path(token): Path<String>) -> ApiResult<Response> {
     let tok = app.tokens.take(&token).ok_or_else(|| ApiError::not_found("no such download, or it expired"))?;
     let s = session(&app, &tok.session)?;
-    let ready = s.meta.lock().unwrap().state == SessState::Ready;
+    let ready = {
+        let m = s.meta.lock().unwrap_or_else(|e| e.into_inner());
+        m.state == SessState::Ready && m.job.is_none()
+    };
     if !ready {
         return Err(ApiError::busy("session is not ready"));
     }
@@ -316,13 +325,13 @@ async fn bisect(State(app): S, h: HeaderMap, Path(id): Path<String>, Json(b): Js
     s.check_free()?;
     app.tokens.drop_session(&id);
     let job = jobs::start_bisect(app.clone(), s, b, actor(&h)).await?;
-    let v = job.view.lock().unwrap().clone();
+    let v = job.view.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Ok(Json(serde_json::to_value(v).unwrap_or_default()))
 }
 
 async fn get_job(State(app): S, Path(id): Path<String>) -> ApiResult<Json<Value>> {
     let job = app.jobs.get(&id).ok_or_else(|| ApiError::not_found("no such job"))?;
-    let v = job.view.lock().unwrap().clone();
+    let v = job.view.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Ok(Json(serde_json::to_value(v).unwrap_or_default()))
 }
 

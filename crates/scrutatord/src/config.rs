@@ -2,7 +2,25 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::de::Deserializer;
 use serde::Deserialize;
+
+/// 支持数字（如 432）或八进制字符串（如 "0660" / "660"），避免运维误把八进制写成十进制 660
+fn deserialize_mode<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ModeRepr {
+        Num(u32),
+        Octal(String),
+    }
+    match ModeRepr::deserialize(d)? {
+        ModeRepr::Num(n) => Ok(n),
+        ModeRepr::Octal(s) => {
+            let trimmed = s.trim().trim_start_matches("0o").trim_start_matches("0O");
+            u32::from_str_radix(trimmed, 8).map_err(|_| serde::de::Error::custom(format!("invalid octal mode '{s}'")))
+        }
+    }
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default)]
@@ -43,7 +61,8 @@ impl Default for Scope {
 pub struct Config {
     /// 管理接口的 Unix 套接字（调用方：legatus 或其他系统）
     pub socket: PathBuf,
-    /// 套接字文件的权限
+    /// 套接字文件的权限（支持数字 432 或八进制字符串 "0660"）
+    #[serde(deserialize_with = "deserialize_mode")]
     pub socket_mode: u32,
     /// 运行状态（会话记录），放 tmpfs
     pub state_dir: PathBuf,
@@ -65,6 +84,8 @@ pub struct Config {
     pub launch_timeout_s: u64,
     /// 其他单个请求的等待上限（下载、打包除外，它们随数据流结束）
     pub op_timeout_s: u64,
+    /// `cdplog` 子命令（points / resolve / unpin）的超时上限
+    pub cdplog_timeout_s: u64,
     /// 调用方没给持有者名前缀时用它
     pub holder_prefix: String,
     pub appliance: Appliance,
@@ -90,6 +111,7 @@ impl Default for Config {
             max_lifetime_s: 8 * 3600,
             launch_timeout_s: 300,
             op_timeout_s: 120,
+            cdplog_timeout_s: 30,
             holder_prefix: "scrutator".into(),
             appliance: Appliance::default(),
             scope: Scope::default(),
@@ -122,5 +144,15 @@ mod tests {
         assert_eq!(c.appliance.memsize_mb, 2048);
         assert_eq!(c.appliance.smp, 2);
         assert_eq!(c.idle_timeout_s, 1800);
+        assert_eq!(c.cdplog_timeout_s, 30);
+    }
+
+    #[test]
+    fn socket_mode_accepts_octal_string_and_number() {
+        let a: Config = serde_json::from_str(r#"{"socket_mode": "0660"}"#).unwrap();
+        assert_eq!(a.socket_mode, 0o660);
+        let b: Config = serde_json::from_str(r#"{"socket_mode": 432}"#).unwrap();
+        assert_eq!(b.socket_mode, 0o660);
+        assert!(serde_json::from_str::<Config>(r#"{"socket_mode": "0899"}"#).is_err());
     }
 }

@@ -8,6 +8,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 
 use crate::config::Config;
@@ -70,16 +71,29 @@ pub struct Resolved {
 }
 
 async fn run_cdplog(cfg: &Config, args: &[String]) -> ApiResult<Vec<u8>> {
-    let out = Command::new(&cfg.cdplog_bin)
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let child = Command::new(&cfg.cdplog_bin)
         .args(args)
         .stdin(Stdio::null())
-        .output()
-        .await
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .map_err(|e| ApiError::source(format!("cannot run {}: {e}", cfg.cdplog_bin.display())))?;
+    let timeout = Duration::from_secs(cfg.cdplog_timeout_s.max(1));
+    let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err(ApiError::source(format!("cdplog {sub} failed: {e}"))),
+        Err(_) => {
+            return Err(ApiError::source(format!(
+                "cdplog {sub} timed out after {}s",
+                timeout.as_secs()
+            )));
+        }
+    };
     if !out.status.success() {
         return Err(ApiError::source(format!(
-            "cdplog {} failed: {}",
-            args.first().map(String::as_str).unwrap_or(""),
+            "cdplog {sub} failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
@@ -125,6 +139,11 @@ pub struct NbdProc {
     pub holder: String,
 }
 
+async fn kill_bounded(child: &mut Child) {
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+}
+
 pub async fn spawn_nbdkit(cfg: &Config, dir: &Path, seq: u64, holder: &str, socket: &Path) -> ApiResult<NbdProc> {
     let pidfile = socket.with_extension("pid");
     let _ = std::fs::remove_file(socket);
@@ -142,32 +161,58 @@ pub async fn spawn_nbdkit(cfg: &Config, dir: &Path, seq: u64, holder: &str, sock
         .arg(format!("point=seq:{seq}"))
         .arg(format!("holder={holder}"))
         .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| ApiError::source(format!("cannot run {}: {e}", cfg.nbdkit_bin.display())))?;
-    // nbdkit 在套接字可用之后才写 pid 文件
+    let mut stderr_pipe = child.stderr.take();
+    // nbdkit 在套接字可用之后才写 pid 文件；同时检查 socket 存在
     for _ in 0..300 {
-        if pidfile.exists() {
+        if pidfile.exists() && socket.exists() {
+            // 后台持续排空 stderr 避免长期运行写满管道阻塞 nbdkit，同时记录到进程日志
+            if let Some(mut err) = stderr_pipe.take() {
+                let h = holder.to_string();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match err.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let msg = String::from_utf8_lossy(&buf[..n]);
+                                tracing::warn!(holder = %h, "nbdkit: {}", msg.trim());
+                            }
+                        }
+                    }
+                });
+            }
             return Ok(NbdProc { child, socket: socket.to_path_buf(), dir: dir.to_path_buf(), holder: holder.into() });
         }
         if let Ok(Some(status)) = child.try_wait() {
+            let mut msg = String::new();
+            if let Some(mut err) = stderr_pipe.take() {
+                let mut buf = Vec::new();
+                let _ = tokio::time::timeout(Duration::from_secs(1), err.read_to_end(&mut buf)).await;
+                msg = String::from_utf8_lossy(&buf).trim().to_string();
+            }
             unpin(cfg, dir, holder).await;
-            return Err(ApiError::source(format!("nbdkit exited ({status}) for {}; see the scrutatord log", dir.display())));
+            let detail = if msg.is_empty() { String::new() } else { format!(": {msg}") };
+            return Err(ApiError::source(format!("nbdkit exited ({status}) for {}{detail}", dir.display())));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let _ = child.kill().await;
+    kill_bounded(&mut child).await;
     unpin(cfg, dir, holder).await;
     Err(ApiError::source(format!("nbdkit did not become ready for {}", dir.display())))
 }
 
 impl NbdProc {
-    /// 先 SIGTERM 让插件正常撤销钉住点，等不到再杀；最后再撤一次钉住点兜底
+    /// 先 SIGTERM 让插件正常撤销钉住点，等不到再强杀（有界等待）；最后再撤一次钉住点兜底
     pub async fn stop(mut self, cfg: &Config) {
         if let Some(pid) = self.child.id() {
             unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
             if tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await.is_err() {
-                let _ = self.child.kill().await;
+                kill_bounded(&mut self.child).await;
             }
         }
         unpin(cfg, &self.dir, &self.holder).await;

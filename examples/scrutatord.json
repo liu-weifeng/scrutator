@@ -1,6 +1,6 @@
 {
   "socket": "/run/scrutator/scrutatord.sock",
-  "socket_mode": 432,
+  "socket_mode": "0660",
   "state_dir": "/run/scrutator",
   "work_dir": "/var/tmp/scrutator",
   "download_listen": "0.0.0.0:8790",

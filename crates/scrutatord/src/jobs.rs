@@ -79,13 +79,16 @@ pub struct Jobs {
 
 impl Jobs {
     pub fn get(&self, id: &str) -> Option<Arc<Job>> {
-        self.map.lock().unwrap().get(id).cloned()
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
     }
 
     /// 结束超过一小时的任务记录删掉
     pub fn expire(&self) {
         let cutoff = now_s().saturating_sub(3600);
-        self.map.lock().unwrap().retain(|_, j| j.view.lock().unwrap().finished.map(|f| f > cutoff).unwrap_or(true));
+        self.map
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, j| j.view.lock().unwrap_or_else(|e| e.into_inner()).finished.map(|f| f > cutoff).unwrap_or(true));
     }
 }
 
@@ -163,7 +166,16 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 async fn probe(app: &App, sess: &Session, rt: &mut Runtime, req: &BisectReq, seq: u64) -> ApiResult<Step> {
     let t = Instant::now();
     sess.seek_locked(&app.cfg, rt, PointReq::Seq(seq)).await?;
-    let time_ns = sess.meta.lock().unwrap().resolved.iter().flatten().next().map(|r| r.time_ns).unwrap_or(0);
+    let time_ns = sess
+        .meta
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .resolved
+        .iter()
+        .flatten()
+        .next()
+        .map(|r| r.time_ns)
+        .unwrap_or(0);
     let (value, note) = evaluate(app, sess, rt, req).await;
     Ok(Step { seq, time_ns, value, note, secs: t.elapsed().as_secs_f64() })
 }
@@ -179,7 +191,7 @@ pub async fn start_bisect(app: Arc<App>, sess: Arc<Session>, req: BisectReq, act
     }
     let id = random_hex(8);
     {
-        let mut m = sess.meta.lock().unwrap();
+        let mut m = sess.meta.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(j) = &m.job {
             return Err(ApiError::busy(format!("session is used by job {j}")));
         }
@@ -199,7 +211,7 @@ pub async fn start_bisect(app: Arc<App>, sess: Arc<Session>, req: BisectReq, act
         }),
         cancel: AtomicBool::new(false),
     });
-    app.jobs.map.lock().unwrap().insert(id.clone(), job.clone());
+    app.jobs.map.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), job.clone());
     app.audit.log(
         &actor,
         Some(&sess.id),
@@ -211,7 +223,7 @@ pub async fn start_bisect(app: Arc<App>, sess: Arc<Session>, req: BisectReq, act
     tokio::spawn(async move {
         let r = run_bisect(&app, &sess, &j, &req, &dir).await;
         {
-            let mut v = j.view.lock().unwrap();
+            let mut v = j.view.lock().unwrap_or_else(|e| e.into_inner());
             v.finished = Some(now_s());
             match r {
                 Ok(result) => {
@@ -228,9 +240,9 @@ pub async fn start_bisect(app: Arc<App>, sess: Arc<Session>, req: BisectReq, act
                 }
             }
         }
-        sess.meta.lock().unwrap().job = None;
+        sess.meta.lock().unwrap_or_else(|e| e.into_inner()).job = None;
         sess.touch();
-        let v = j.view.lock().unwrap().clone();
+        let v = j.view.lock().unwrap_or_else(|e| e.into_inner()).clone();
         app.audit.log(
             &actor,
             Some(&sess.id),
@@ -258,7 +270,7 @@ async fn run_bisect(app: &App, sess: &Session, job: &Job, req: &BisectReq, dir: 
             Ok(())
         }
     };
-    let push = |s: &Step| job.view.lock().unwrap().steps.push(s.clone());
+    let push = |s: &Step| job.view.lock().unwrap_or_else(|e| e.into_inner()).steps.push(s.clone());
 
     let g = probe(app, sess, &mut rt, req, good).await?;
     push(&g);
@@ -289,7 +301,7 @@ async fn run_bisect(app: &App, sess: &Session, job: &Job, req: &BisectReq, dir: 
         }
     }
     // 会话停在好的一侧
-    if sess.meta.lock().unwrap().resolved.iter().flatten().next().map(|r| r.seq) != Some(good_step.seq) {
+    if sess.meta.lock().unwrap_or_else(|e| e.into_inner()).resolved.iter().flatten().next().map(|r| r.seq) != Some(good_step.seq) {
         sess.seek_locked(cfg, &mut rt, PointReq::Seq(good_step.seq)).await?;
     }
     let (lo, hi) = (good_step.seq.min(bad_step.seq), good_step.seq.max(bad_step.seq));
@@ -306,12 +318,9 @@ async fn run_bisect(app: &App, sess: &Session, job: &Job, req: &BisectReq, dir: 
 pub async fn cancel(app: &App, id: &str) -> ApiResult<()> {
     let job = app.jobs.get(id).ok_or_else(|| ApiError::not_found("no such job"))?;
     job.cancel.store(true, Ordering::SeqCst);
-    let sid = job.view.lock().unwrap().session.clone();
+    let sid = job.view.lock().unwrap_or_else(|e| e.into_inner()).session.clone();
     if let Some(sess) = app.session(&sid) {
-        let c = sess.canceller.lock().unwrap().clone();
-        if let Some(c) = c {
-            c.cancel().await;
-        }
+        sess.cancel_inflight().await;
     }
     Ok(())
 }

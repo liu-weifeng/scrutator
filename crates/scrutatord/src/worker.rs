@@ -156,14 +156,15 @@ impl WorkerClient {
         }
     }
 
-    /// 请工作进程关闭 appliance 后退出；等不到就杀掉
+    /// 请工作进程关闭 appliance 后退出；等不到就强杀（有界等待，防 D 状态永久阻塞）
     pub async fn shutdown(mut self) {
         if !self.broken {
             let _ = self.call(Op::Shutdown, Some(Duration::from_secs(30))).await;
         }
         drop(self.stdin);
         if tokio::time::timeout(Duration::from_secs(10), self.child.wait()).await.is_err() {
-            let _ = self.child.kill().await;
+            let _ = self.child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await;
         }
     }
 }

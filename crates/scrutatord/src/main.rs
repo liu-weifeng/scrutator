@@ -89,30 +89,52 @@ async fn run(cfg: config::Config) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", cfg.socket.display()))?;
     tracing::info!(socket = %cfg.socket.display(), "scrutatord listening");
 
+    let (shutdown_tx, mut shutdown_rx_unix) = tokio::sync::watch::channel(false);
+    let mut download_task = None;
     if let Some(addr) = &cfg.download_listen {
         let tl = tokio::net::TcpListener::bind(addr).await.map_err(|e| format!("{addr}: {e}"))?;
         tracing::info!(%addr, "download listener");
         let r = api::download_router().with_state(app.clone());
-        tokio::spawn(async move {
-            if let Err(e) = axum::serve(tl, r).await {
+        let mut dl_rx = shutdown_tx.subscribe();
+        download_task = Some(tokio::spawn(async move {
+            let sig = async move {
+                while !*dl_rx.borrow() {
+                    if dl_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            };
+            if let Err(e) = axum::serve(tl, r).with_graceful_shutdown(sig).await {
                 tracing::error!("download listener: {e}");
             }
-        });
+        }));
     }
 
-    let shutdown = async {
+    tokio::spawn(async move {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending::<()>().await } } => {}
         }
+        let _ = shutdown_tx.send(true);
+    });
+
+    let unix_sig = async move {
+        while !*shutdown_rx_unix.borrow() {
+            if shutdown_rx_unix.changed().await.is_err() {
+                break;
+            }
+        }
     };
     axum::serve(ul, api::router(app.clone()))
-        .with_graceful_shutdown(shutdown)
+        .with_graceful_shutdown(unix_sig)
         .await
         .map_err(|e| format!("serve: {e}"))?;
     tracing::info!("shutting down; closing sessions");
     app.close_all().await;
+    if let Some(h) = download_task {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), h).await;
+    }
     let _ = std::fs::remove_file(&cfg.socket);
     Ok(())
 }

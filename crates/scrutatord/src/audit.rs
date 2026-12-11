@@ -32,7 +32,7 @@ impl Audit {
         });
         tracing::info!(target: "scrutator::audit", "{ev}");
         if let Some(f) = &self.file {
-            let mut f = f.lock().unwrap();
+            let mut f = f.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(e) = writeln!(f, "{ev}") {
                 tracing::error!("cannot write audit log: {e}");
             }

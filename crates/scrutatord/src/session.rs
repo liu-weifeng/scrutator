@@ -149,7 +149,7 @@ async fn stop_all(cfg: &Config, nbd: Vec<NbdProc>) {
 
 impl Session {
     pub fn view(&self) -> SessionView {
-        let m = self.meta.lock().unwrap();
+        let m = self.meta.lock().unwrap_or_else(|e| e.into_inner());
         let disks = self
             .disks
             .iter()
@@ -183,12 +183,25 @@ impl Session {
     }
 
     pub fn touch(&self) {
-        self.meta.lock().unwrap().last_used = now_s();
+        self.meta.lock().unwrap_or_else(|e| e.into_inner()).last_used = now_s();
+    }
+
+    pub fn mark_broken(&self, msg: impl Into<String>) {
+        let mut m = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        m.state = SessState::Broken;
+        m.error = Some(msg.into());
+    }
+
+    pub async fn cancel_inflight(&self) {
+        let c = self.canceller.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(c) = c {
+            c.cancel().await;
+        }
     }
 
     /// 普通请求：会话被后台任务占用时拒绝
     pub fn check_free(&self) -> ApiResult<()> {
-        let m = self.meta.lock().unwrap();
+        let m = self.meta.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(j) = &m.job {
             return Err(ApiError::busy(format!("session is used by job {j}")));
         }
@@ -289,16 +302,16 @@ impl Session {
 
     /// 第一次打开
     pub async fn start(&self, cfg: &Config) -> ApiResult<()> {
-        let point = self.meta.lock().unwrap().point;
+        let point = self.meta.lock().unwrap_or_else(|e| e.into_inner()).point;
         let mut rt = self.rt.lock().await;
         let p = self.prepare(cfg, point, 0).await?;
         self.write_record(cfg, &p.nbd);
         match self.launch(cfg, p.drives, 0).await {
             Ok((w, lr)) => {
-                *self.canceller.lock().unwrap() = Some(w.canceller());
+                *self.canceller.lock().unwrap_or_else(|e| e.into_inner()) = Some(w.canceller());
                 rt.worker = Some(w);
                 rt.nbd = p.nbd;
-                let mut m = self.meta.lock().unwrap();
+                let mut m = self.meta.lock().unwrap_or_else(|e| e.into_inner());
                 m.resolved = p.resolved;
                 m.launch = lr;
                 m.last_used = now_s();
@@ -318,10 +331,10 @@ impl Session {
     }
 
     pub async fn seek_locked(&self, cfg: &Config, rt: &mut Runtime, point: PointReq) -> ApiResult<()> {
-        let gen = self.meta.lock().unwrap().gen + 1;
+        let gen = self.meta.lock().unwrap_or_else(|e| e.into_inner()).gen + 1;
         // 先在新位置起 nbdkit：失败时旧的一套原样保留
         let p = self.prepare(cfg, point, gen).await?;
-        *self.canceller.lock().unwrap() = None;
+        *self.canceller.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(w) = rt.worker.take() {
             w.shutdown().await;
         }
@@ -329,7 +342,7 @@ impl Session {
         rt.nbd = p.nbd;
         self.write_record(cfg, &rt.nbd);
         {
-            let mut m = self.meta.lock().unwrap();
+            let mut m = self.meta.lock().unwrap_or_else(|e| e.into_inner());
             m.gen = gen;
             m.point = point;
             m.resolved = p.resolved;
@@ -338,18 +351,16 @@ impl Session {
         }
         match self.launch(cfg, p.drives, gen).await {
             Ok((w, lr)) => {
-                *self.canceller.lock().unwrap() = Some(w.canceller());
+                *self.canceller.lock().unwrap_or_else(|e| e.into_inner()) = Some(w.canceller());
                 rt.worker = Some(w);
-                let mut m = self.meta.lock().unwrap();
+                let mut m = self.meta.lock().unwrap_or_else(|e| e.into_inner());
                 m.launch = lr;
                 m.state = SessState::Ready;
                 m.error = None;
                 Ok(())
             }
             Err(e) => {
-                let mut m = self.meta.lock().unwrap();
-                m.state = SessState::Broken;
-                m.error = Some(e.message.clone());
+                self.mark_broken(e.message.clone());
                 Err(e)
             }
         }
@@ -368,14 +379,12 @@ impl Session {
             Ok(v) => {
                 if let Some(fs) = mount_fs {
                     let mode = v.get("mode").and_then(|m| m.as_str()).unwrap_or("").to_string();
-                    self.meta.lock().unwrap().mounted = Some((fs, mode));
+                    self.meta.lock().unwrap_or_else(|e| e.into_inner()).mounted = Some((fs, mode));
                 }
                 Ok(v)
             }
             Err(crate::worker::CallError::Dead(msg)) => {
-                let mut m = self.meta.lock().unwrap();
-                m.state = SessState::Broken;
-                m.error = Some(msg.clone());
+                self.mark_broken(msg.clone());
                 Err(crate::worker::CallError::Dead(msg).into())
             }
             Err(e) => Err(e.into()),
@@ -389,7 +398,7 @@ impl Session {
 
     /// 关闭：打断在途请求，关工作进程和 nbdkit（撤钉住点），删工作目录和记录
     pub async fn close(&self, cfg: &Config) {
-        let c = self.canceller.lock().unwrap().take();
+        let c = self.canceller.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(c) = c {
             c.cancel().await;
         }
@@ -417,8 +426,8 @@ impl Session {
     }
 }
 
-/// 守护进程启动时：撤销上次遗留的钉住点、删遗留的工作目录。
-/// 工作进程在守护进程退出时随标准输入关闭而退出，nbdkit 带 --exit-with-parent。
+/// 守护进程启动时：撤销上次遗留的钉住点、停掉残留的 worker scope、删遗留的工作目录。
+/// 单次 unpin 限时 5 秒，避免备份池暂不可达时阻塞守护进程启动。
 pub async fn cleanup_stale(cfg: &Config) {
     let dir = cfg.sessions_dir();
     let Ok(rd) = std::fs::read_dir(&dir) else { return };
@@ -430,8 +439,16 @@ pub async fn cleanup_stale(cfg: &Config) {
         }
         match std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Record>(&b).ok()) {
             Some(rec) => {
+                if cfg.scope.enabled {
+                    stop_stale_scopes(&rec.id).await;
+                }
                 for (chain, holder) in &rec.pins {
-                    source::unpin(cfg, chain, holder).await;
+                    if tokio::time::timeout(Duration::from_secs(5), source::unpin(cfg, chain, holder))
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!(session = %rec.id, holder = %holder, "stale unpin timed out during startup");
+                    }
                 }
                 if rec.dir.starts_with(&cfg.work_dir) {
                     let _ = std::fs::remove_dir_all(&rec.dir);
@@ -447,6 +464,23 @@ pub async fn cleanup_stale(cfg: &Config) {
         for e in rd.flatten() {
             let _ = std::fs::remove_dir_all(e.path());
         }
+    }
+}
+
+async fn stop_stale_scopes(session_id: &str) {
+    let pattern = format!("scrutator-worker-{session_id}-g*.scope");
+    let Ok(mut child) = tokio::process::Command::new("systemctl")
+        .args(["stop", "--no-block", &pattern])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+    else {
+        return;
+    };
+    if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+        let _ = child.start_kill();
     }
 }
 

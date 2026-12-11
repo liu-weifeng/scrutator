@@ -65,13 +65,13 @@ pub struct Tokens {
 impl Tokens {
     pub fn insert(&self, t: Token) -> String {
         let id = random_hex(24);
-        self.map.lock().unwrap().insert(id.clone(), t);
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), t);
         id
     }
 
     /// 取出即作废
     pub fn take(&self, id: &str) -> Option<Token> {
-        let t = self.map.lock().unwrap().remove(id)?;
+        let t = self.map.lock().unwrap_or_else(|e| e.into_inner()).remove(id)?;
         if t.expires < now_s() {
             None
         } else {
@@ -81,11 +81,11 @@ impl Tokens {
 
     pub fn expire(&self) {
         let now = now_s();
-        self.map.lock().unwrap().retain(|_, t| t.expires >= now);
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, t| t.expires >= now);
     }
 
     pub fn drop_session(&self, session: &str) {
-        self.map.lock().unwrap().retain(|_, t| t.session != session);
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, t| t.session != session);
     }
 }
 
@@ -97,6 +97,20 @@ fn basename(p: &[u8]) -> &[u8] {
     }
 }
 
+/// 校验客户机路径：必须以 `/` 开头、不含 NUL 且不含 `..` 路径穿越成分
+fn validate_guest_path(p: &[u8]) -> ApiResult<()> {
+    if p.is_empty() || p[0] != b'/' {
+        return Err(ApiError::bad_request("guest path must be absolute (start with '/')"));
+    }
+    if p.contains(&0) {
+        return Err(ApiError::bad_request("guest path must not contain NUL bytes"));
+    }
+    if p.split(|&b| b == b'/').any(|seg| seg == b"..") {
+        return Err(ApiError::bad_request("guest path must not contain '..' components"));
+    }
+    Ok(())
+}
+
 /// 核对选中的内容，定下下载形式和文件名
 pub async fn plan(app: &App, sess: &Session, req: &DownloadReq) -> ApiResult<(Plan, String)> {
     if req.items.is_empty() {
@@ -104,6 +118,9 @@ pub async fn plan(app: &App, sess: &Session, req: &DownloadReq) -> ApiResult<(Pl
     }
     if req.items.len() > 10_000 {
         return Err(ApiError::bad_request("at most 10000 items"));
+    }
+    for p in &req.items {
+        validate_guest_path(p.as_bytes())?;
     }
     let mut stats = Vec::new();
     {
@@ -197,7 +214,7 @@ async fn pipe_op(
         libc::fcntl(fd, libc::F_SETFL, fl & !libc::O_NONBLOCK);
     }
     let op = make_op(fifo.to_string_lossy().into_owned());
-    let mut reader = tokio::fs::File::from_std(reader);
+    let reader = tokio::fs::File::from_std(reader);
 
     let worker = rt.worker.as_mut().ok_or_else(|| ApiError::busy("session has no worker"))?;
     let call = async {
@@ -206,16 +223,28 @@ async fn pipe_op(
         r
     };
     let copy = async {
+        // 把 reader 移入 copy 并在返回前显式 drop：客户端断开时立即关闭 FIFO 读端并发送 cancel，
+        // 避免写端阻塞导致 tokio::join! 死锁。
+        let mut reader = reader;
         let mut total = 0u64;
         let mut buf = vec![0u8; 256 * 1024];
         loop {
-            let n = reader.read(&mut buf).await?;
+            let n = match reader.read(&mut buf).await {
+                Ok(n) => n,
+                Err(e) => {
+                    drop(reader);
+                    sess.cancel_inflight().await;
+                    return Err(e);
+                }
+            };
             if n == 0 {
+                drop(reader);
                 return Ok::<u64, io::Error>(total);
             }
             total += n as u64;
             if tx.send(Ok(Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
-                // 客户端断开：丢掉读端，工作进程写管道会失败并结束请求
+                drop(reader);
+                sess.cancel_inflight().await;
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "client went away"));
             }
         }
@@ -223,6 +252,9 @@ async fn pipe_op(
     let (called, copied) = tokio::join!(call, copy);
     let _ = std::fs::remove_file(&fifo);
     sess.touch();
+    if let Err(crate::worker::CallError::Dead(ref msg)) = called {
+        sess.mark_broken(msg.clone());
+    }
     called.map_err(ApiError::from)?;
     copied.map_err(|e| ApiError::internal(format!("stream: {e}")))
 }
@@ -272,15 +304,22 @@ fn raw_header(name: &[u8], size: u64, mode: u32, uid: u64, gid: u64, mtime: u64,
     h
 }
 
+/// 规范化归档成员路径：去掉前导 `/`、空段、`.` 与 `..`（兜底防 tar-slip）
+fn sanitize_tar_name(path: &[u8]) -> Vec<u8> {
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for seg in path.split(|&b| b == b'/') {
+        if seg.is_empty() || seg == b"." || seg == b".." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    parts.join(&b'/')
+}
+
 /// 一个普通文件的头（可能带一个 PAX 扩展头）
 pub fn tar_header(path: &[u8], st: &Stat) -> Vec<u8> {
-    let name: &[u8] = {
-        let mut p = path;
-        while let Some(rest) = p.strip_prefix(b"/") {
-            p = rest;
-        }
-        p
-    };
+    let clean = sanitize_tar_name(path);
+    let name: &[u8] = &clean;
     let size = st.size.max(0) as u64;
     let uid = st.uid.max(0) as u64;
     let gid = st.gid.max(0) as u64;
@@ -473,5 +512,14 @@ mod tests {
         assert_eq!(pad_len(512), 0);
         let d = disposition("报告 1.txt");
         assert!(d.to_str().unwrap().contains("filename*=UTF-8''%E6%8A%A5%E5%91%8A%201.txt"));
+    }
+
+    #[test]
+    fn guest_path_rejects_traversal() {
+        assert!(validate_guest_path(b"/etc/hosts").is_ok());
+        assert!(validate_guest_path(b"etc/hosts").is_err());
+        assert!(validate_guest_path(b"/a/../b").is_err());
+        assert!(validate_guest_path(b"/a/b\0c").is_err());
+        assert_eq!(sanitize_tar_name(b"//etc/./../hosts"), b"etc/hosts");
     }
 }

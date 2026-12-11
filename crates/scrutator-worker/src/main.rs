@@ -59,14 +59,20 @@ fn stat_of(s: &ScrStat) -> Stat {
     }
 }
 
-/// 不重放日志时的挂载选项；不认识的类型返回 None
-fn no_replay_options(fstype: &str) -> Option<&'static str> {
+/// 不重放日志时的挂载选项（按优先顺序尝试）；不认识的类型返回空切片
+fn no_replay_options(fstype: &str) -> &'static [&'static str] {
     match fstype {
-        "ext3" | "ext4" => Some("ro,noload"),
-        "xfs" => Some("ro,norecovery"),
-        "btrfs" => Some("ro,nologreplay"),
-        _ => None,
+        "ext3" | "ext4" => &["ro,noload"],
+        "xfs" => &["ro,norecovery"],
+        "btrfs" => &["ro,rescue=nologreplay", "ro,nologreplay"],
+        "ntfs" => &["ro,norecover"],
+        _ => &[],
     }
+}
+
+/// 遇到脏日志时需要在覆盖层里先 rw 重放日志再切回 ro 的文件系统类型
+fn supports_rw_replay(fstype: &str) -> bool {
+    matches!(fstype, "ext3" | "ext4" | "xfs" | "btrfs")
 }
 
 fn browsable(fstype: &str) -> bool {
@@ -122,8 +128,12 @@ impl State {
                 Drive::File { path, format } => g.add_drive_file_ro(path, format.as_deref()).map_err(gerr)?,
             }
         }
-        g.launch().map_err(gerr)?;
-        *self.canceller.lock().unwrap() = Some(g.canceller());
+        // launch 本身可能耗时数十秒，提前注册 canceller 以便 launch 期间也能响应 cancel
+        *self.canceller.lock().unwrap_or_else(|e| e.into_inner()) = Some(g.canceller());
+        if let Err(e) = g.launch() {
+            *self.canceller.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return Err(gerr(e));
+        }
 
         let mut result = LaunchResult::default();
         // 识别失败不算错：没有可识别的操作系统时仍可按文件系统浏览
@@ -193,19 +203,60 @@ impl State {
         g.umount_all().map_err(gerr)?;
         self.mounted = None;
         self.dir_cache = None;
-        // 盘是只读加入的（libguestfs 覆盖层），只读挂载时文件系统可以重放日志，重放的写只进覆盖层
+        // 盘是以只读加入的（libguestfs 临时覆盖层，绝不写回原盘）。
+        // 先试直接 ro 挂载（干净文件系统零覆盖层写入）；若失败且为日志型文件系统（如 XFS/Btrfs
+        // 脏日志禁止直接 ro 挂载），先在覆盖层里 rw 挂载完成日志重放，再卸载并切回 ro；
+        // 重放仍失败时退回不重放挂载（no_replay）。
         match g.mount_options("ro", fs, b"/") {
             Ok(()) => self.mount_mode = "normal".into(),
-            Err(first) => match no_replay_options(&fstype) {
-                Some(opts) => {
-                    g.mount_options(opts, fs, b"/").map_err(|e| {
-                        werr("guestfs", format!("mount failed: {}; without log replay: {}", first.message, e.message))
-                    })?;
-                    eprintln!("scrutator-worker: mounted {} without log replay: {}", String::from_utf8_lossy(fs), first.message);
+            Err(first) => {
+                let replayed = if supports_rw_replay(&fstype) {
+                    match g.mount_options("rw", fs, b"/") {
+                        Ok(()) => {
+                            let _ = g.umount_all();
+                            g.mount_options("ro", fs, b"/").is_ok()
+                        }
+                        Err(_) => {
+                            let _ = g.umount_all();
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                if replayed {
+                    self.mount_mode = "normal".into();
+                } else {
+                    let opts_list = no_replay_options(&fstype);
+                    if opts_list.is_empty() {
+                        return Err(gerr(first));
+                    }
+                    let mut last_err = None;
+                    let mut mounted_no_replay = false;
+                    for opts in opts_list {
+                        match g.mount_options(opts, fs, b"/") {
+                            Ok(()) => {
+                                mounted_no_replay = true;
+                                break;
+                            }
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                    if !mounted_no_replay {
+                        let detail = last_err.map(|e| e.message).unwrap_or_default();
+                        return Err(werr(
+                            "guestfs",
+                            format!("mount failed: {}; without log replay: {}", first.message, detail),
+                        ));
+                    }
+                    eprintln!(
+                        "scrutator-worker: mounted {} without log replay: {}",
+                        String::from_utf8_lossy(fs),
+                        first.message
+                    );
                     self.mount_mode = "no_replay".into();
                 }
-                None => return Err(gerr(first)),
-            },
+            }
         }
         self.mounted = Some(fs.to_vec());
         Ok(())
@@ -292,7 +343,7 @@ impl State {
 
     fn close(&mut self) {
         // 先撤掉 Canceller，保证关句柄之后不会再被调用
-        *self.canceller.lock().unwrap() = None;
+        *self.canceller.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(g) = self.g.take() {
             let _ = g.umount_all();
             let _ = g.shutdown();
@@ -344,7 +395,7 @@ fn main() {
             }
             match serde_json::from_str::<Request>(&line) {
                 Ok(Request { op: Op::Cancel, .. }) => {
-                    if let Some(c) = reader_cancel.lock().unwrap().as_ref() {
+                    if let Some(c) = reader_cancel.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                         c.cancel();
                     }
                 }
@@ -397,8 +448,13 @@ mod tests {
 
     #[test]
     fn replay_fallbacks() {
-        assert_eq!(no_replay_options("xfs"), Some("ro,norecovery"));
-        assert_eq!(no_replay_options("ntfs"), None);
+        assert_eq!(no_replay_options("xfs"), &["ro,norecovery"]);
+        assert_eq!(no_replay_options("btrfs"), &["ro,rescue=nologreplay", "ro,nologreplay"]);
+        assert_eq!(no_replay_options("ntfs"), &["ro,norecover"]);
+        assert!(no_replay_options("vfat").is_empty());
+        assert!(supports_rw_replay("xfs"));
+        assert!(supports_rw_replay("ext4"));
+        assert!(!supports_rw_replay("ntfs"));
         assert!(!browsable("swap"));
         assert!(browsable("ext4"));
     }
