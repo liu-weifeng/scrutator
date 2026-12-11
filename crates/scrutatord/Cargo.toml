@@ -1,0 +1,26 @@
+[package]
+name = "scrutatord"
+description = "scrutator daemon: sessions, disk sources, downloads and file-history jobs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "scrutatord"
+path = "src/main.rs"
+
+[dependencies]
+scrutator-proto.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+rand.workspace = true
+libc.workspace = true
+futures-core = "0.3"

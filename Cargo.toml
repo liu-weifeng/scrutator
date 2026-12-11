@@ -1,0 +1,38 @@
+# scrutator：按时间点读取虚拟机磁盘里的文件（设计：ferrostack docs/vm-cdp-file-restore-design.md）
+[workspace]
+resolver = "2"
+members = [
+    "crates/scrutator-proto",
+    "crates/scrutator-guestfs",
+    "crates/scrutator-worker",
+    "crates/scrutatord",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Proprietary"
+rust-version = "1.80"
+
+# 版本与 praesidium、legatus 保持一致，共用同一份 cargo 缓存
+[workspace.dependencies]
+scrutator-proto = { path = "crates/scrutator-proto" }
+scrutator-guestfs = { path = "crates/scrutator-guestfs" }
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+axum = { version = "0.8", features = ["macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "1"
+base64 = "0.22"
+rand = "0.8"
+libc = "0.2"
+cc = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

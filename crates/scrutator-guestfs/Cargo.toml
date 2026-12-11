@@ -1,0 +1,15 @@
+[package]
+name = "scrutator-guestfs"
+description = "Minimal safe Rust binding to the parts of libguestfs scrutator uses"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+links = "guestfs"
+build = "build.rs"
+
+[dependencies]
+libc.workspace = true
+
+[build-dependencies]
+cc.workspace = true

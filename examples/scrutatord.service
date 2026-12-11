@@ -1,0 +1,20 @@
+[Unit]
+Description=scrutator: browse and download files from VM disks at any point in time
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/scrutatord --config /etc/scrutator/scrutatord.json
+Restart=on-failure
+RestartSec=5
+# 工作进程用 systemd-run --scope 放进各自的 scope；守护进程退出时它们随标准输入关闭而退出
+KillMode=mixed
+TimeoutStopSec=60
+RuntimeDirectory=scrutator
+RuntimeDirectoryMode=0750
+# 会话记录在重启后还要用来撤销遗留的钉住点
+RuntimeDirectoryPreserve=yes
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=multi-user.target

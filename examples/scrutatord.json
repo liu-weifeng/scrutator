@@ -1,0 +1,21 @@
+{
+  "socket": "/run/scrutator/scrutatord.sock",
+  "socket_mode": 432,
+  "state_dir": "/run/scrutator",
+  "work_dir": "/var/tmp/scrutator",
+  "download_listen": "0.0.0.0:8790",
+  "download_token_ttl_s": 600,
+  "audit_log": "/var/log/scrutator/audit.jsonl",
+  "worker_bin": "/usr/lib/scrutator/scrutator-worker",
+  "nbdkit_bin": "nbdkit",
+  "cdplog_bin": "cdplog",
+  "cdplog_plugin": "/usr/lib/xvirt/nbdkit-cdplog-plugin.so",
+  "max_sessions": 4,
+  "idle_timeout_s": 1800,
+  "max_lifetime_s": 28800,
+  "launch_timeout_s": 300,
+  "op_timeout_s": 120,
+  "holder_prefix": "scrutator",
+  "appliance": { "memsize_mb": 1024, "smp": 2, "backend": "direct", "path": null },
+  "scope": { "enabled": true, "memory_max_mb": 1536, "cpu_quota_percent": 200, "slice": "virt.slice" }
+}

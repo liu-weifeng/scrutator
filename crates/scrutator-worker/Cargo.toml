@@ -1,0 +1,19 @@
+[package]
+name = "scrutator-worker"
+description = "Per-session worker: holds one libguestfs appliance and serves file requests over stdio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "scrutator-worker"
+path = "src/main.rs"
+
+[dependencies]
+scrutator-proto.workspace = true
+scrutator-guestfs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+libc.workspace = true
