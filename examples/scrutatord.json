@@ -3,7 +3,7 @@
   "socket_mode": "0660",
   "state_dir": "/run/scrutator",
   "work_dir": "/var/tmp/scrutator",
-  "download_listen": "0.0.0.0:8790",
+  "download_listen": "127.0.0.1:8792",
   "download_token_ttl_s": 600,
   "audit_log": "/var/log/scrutator/audit.jsonl",
   "worker_bin": "/usr/lib/scrutator/scrutator-worker",
