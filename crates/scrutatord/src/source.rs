@@ -8,7 +8,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 
 use crate::config::Config;
@@ -71,6 +72,10 @@ pub struct Resolved {
 }
 
 async fn run_cdplog(cfg: &Config, args: &[String]) -> ApiResult<Vec<u8>> {
+    run_cdplog_for(cfg, args, Duration::from_secs(cfg.cdplog_timeout_s.max(1))).await
+}
+
+async fn run_cdplog_for(cfg: &Config, args: &[String], timeout: Duration) -> ApiResult<Vec<u8>> {
     let sub = args.first().map(String::as_str).unwrap_or("");
     let child = Command::new(&cfg.cdplog_bin)
         .args(args)
@@ -80,7 +85,6 @@ async fn run_cdplog(cfg: &Config, args: &[String]) -> ApiResult<Vec<u8>> {
         .kill_on_drop(true)
         .spawn()
         .map_err(|e| ApiError::source(format!("cannot run {}: {e}", cfg.cdplog_bin.display())))?;
-    let timeout = Duration::from_secs(cfg.cdplog_timeout_s.max(1));
     let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Ok(Ok(o)) => o,
         Ok(Err(e)) => return Err(ApiError::source(format!("cdplog {sub} failed: {e}"))),
@@ -131,12 +135,91 @@ pub async fn unpin(cfg: &Config, dir: &Path, holder: &str) {
     }
 }
 
-/// 一个为 CDP 盘起的 nbdkit
+/// 一次写，`cdplog changes --json` 的一项
+#[derive(Clone, Debug, Deserialize)]
+pub struct ChangeRow {
+    pub seq: u64,
+}
+
+/// 一簇写，`cdplog changes --cluster --json` 的一项
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ClusterRow {
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub first_time: u64,
+    pub last_time: u64,
+    pub count: u64,
+    pub exact: bool,
+    pub point_seq: u64,
+    pub point_time: u64,
+    pub idle: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChangesOut {
+    pub truncated: bool,
+    #[serde(default)]
+    pub changes: Vec<ChangeRow>,
+    #[serde(default)]
+    pub clusters: Vec<ClusterRow>,
+}
+
+pub struct ChangesReq<'a> {
+    pub dir: &'a Path,
+    pub from: u64,
+    pub to: u64,
+    /// 范围列表文件，一行一个 `<偏移> <长度>`
+    pub ranges: &'a Path,
+    pub limit: u64,
+    /// 聚簇间隔和空闲门槛（毫秒）；不给时列出逐条的写
+    pub cluster: Option<(u64, u64)>,
+}
+
+pub async fn changes(cfg: &Config, r: &ChangesReq<'_>) -> ApiResult<ChangesOut> {
+    let mut args = vec!["changes".to_string(), dir_arg(r.dir)?];
+    let mut opt = |k: &str, v: String| args.extend([k.to_string(), v]);
+    opt("--from", r.from.to_string());
+    opt("--to", r.to.to_string());
+    opt("--ranges", dir_arg(r.ranges)?);
+    opt("--limit", r.limit.to_string());
+    if let Some((within, gap)) = r.cluster {
+        opt("--cluster", within.to_string());
+        opt("--gap", gap.to_string());
+    }
+    args.push("--json".into());
+    let out = run_cdplog_for(cfg, &args, Duration::from_secs(cfg.cdplog_scan_timeout_s.max(1))).await?;
+    serde_json::from_slice(&out).map_err(|e| ApiError::source(format!("cdplog changes: bad JSON: {e}")))
+}
+
+/// 几条链共有的同步点：`(编号, 时间)`，按时间升序。输入是各链 `cdplog points --json` 的输出。
+pub fn common_syncs(points: &[serde_json::Value]) -> Vec<(u64, u64)> {
+    let list = |v: &serde_json::Value| -> Vec<(u64, u64)> {
+        let rows = v.get("sync_points").and_then(|s| s.as_array()).cloned().unwrap_or_default();
+        rows.iter().filter_map(|p| Some((p.get("id")?.as_u64()?, p.get("time")?.as_u64()?))).collect()
+    };
+    let Some((first, rest)) = points.split_first() else { return Vec::new() };
+    let mut out = list(first);
+    for p in rest {
+        let ids: std::collections::HashSet<u64> = list(p).into_iter().map(|x| x.0).collect();
+        out.retain(|x| ids.contains(&x.0));
+    }
+    out.sort_by_key(|x| (x.1, x.0));
+    out
+}
+
+/// 一个 nbdkit：一块盘的只读视图，或者整个会话的全部 CDP 盘（可换点）
 pub struct NbdProc {
     pub child: Child,
     pub socket: PathBuf,
-    pub dir: PathBuf,
-    pub holder: String,
+    /// 它登记的钉住点：链目录、持有者名
+    pub pins: Vec<(PathBuf, String)>,
+    /// 可换点的会话的控制口
+    pub control: Option<PathBuf>,
+}
+
+/// 会话里第 `i` 块盘的导出名
+pub fn export_name(i: usize) -> String {
+    format!("d{i}")
 }
 
 async fn kill_bounded(child: &mut Child) {
@@ -144,12 +227,62 @@ async fn kill_bounded(child: &mut Child) {
     let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
 }
 
+/// 一块盘的只读视图
 pub async fn spawn_nbdkit(cfg: &Config, dir: &Path, seq: u64, holder: &str, socket: &Path) -> ApiResult<NbdProc> {
+    let args = vec![format!("dir={}", dir_arg(dir)?), format!("point=seq:{seq}"), format!("holder={holder}")];
+    spawn_plugin(cfg, true, args, socket, vec![(dir.to_path_buf(), holder.to_string())], None).await
+}
+
+/// 可换点的会话里的一块盘
+pub struct SessionDisk {
+    pub export: String,
+    pub dir: PathBuf,
+    pub seq: u64,
+    pub holder: String,
+}
+
+/// 一个 nbdkit 导出会话的全部 CDP 盘，各叠一层写吸收层，经控制口一起换点
+pub async fn spawn_session(cfg: &Config, disks: &[SessionDisk], scratch: &Path, socket: &Path) -> ApiResult<NbdProc> {
+    let control = socket.with_extension("ctl");
+    let _ = std::fs::remove_file(&control);
+    let mut args = vec![
+        format!("scratch={}", dir_arg(scratch)?),
+        format!("scratch-max={}M", cfg.scratch_max_mb.max(1)),
+        format!("control={}", dir_arg(&control)?),
+    ];
+    for d in disks {
+        args.push(format!("export={}", d.export));
+        args.push(format!("dir={}", dir_arg(&d.dir)?));
+        args.push(format!("point=seq:{}", d.seq));
+        args.push(format!("holder={}", d.holder));
+    }
+    let pins = disks.iter().map(|d| (d.dir.clone(), d.holder.clone())).collect();
+    spawn_plugin(cfg, false, args, socket, pins, Some(control)).await
+}
+
+async fn unpin_all(cfg: &Config, pins: &[(PathBuf, String)]) {
+    for (dir, holder) in pins {
+        unpin(cfg, dir, holder).await;
+    }
+}
+
+async fn spawn_plugin(
+    cfg: &Config,
+    readonly: bool,
+    args: Vec<String>,
+    socket: &Path,
+    pins: Vec<(PathBuf, String)>,
+    control: Option<PathBuf>,
+) -> ApiResult<NbdProc> {
+    let label = pins.iter().map(|(d, _)| d.display().to_string()).collect::<Vec<_>>().join(", ");
     let pidfile = socket.with_extension("pid");
     let _ = std::fs::remove_file(socket);
     let _ = std::fs::remove_file(&pidfile);
-    let mut child = Command::new(&cfg.nbdkit_bin)
-        .arg("-r")
+    let mut cmd = Command::new(&cfg.nbdkit_bin);
+    if readonly {
+        cmd.arg("-r");
+    }
+    let mut child = cmd
         .arg("-f")
         .arg("--exit-with-parent")
         .arg("-U")
@@ -157,9 +290,7 @@ pub async fn spawn_nbdkit(cfg: &Config, dir: &Path, seq: u64, holder: &str, sock
         .arg("-P")
         .arg(&pidfile)
         .arg(&cfg.cdplog_plugin)
-        .arg(format!("dir={}", dir_arg(dir)?))
-        .arg(format!("point=seq:{seq}"))
-        .arg(format!("holder={holder}"))
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -172,7 +303,7 @@ pub async fn spawn_nbdkit(cfg: &Config, dir: &Path, seq: u64, holder: &str, sock
         if pidfile.exists() && socket.exists() {
             // 后台持续排空 stderr 避免长期运行写满管道阻塞 nbdkit，同时记录到进程日志
             if let Some(mut err) = stderr_pipe.take() {
-                let h = holder.to_string();
+                let h = label.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     loop {
@@ -180,13 +311,13 @@ pub async fn spawn_nbdkit(cfg: &Config, dir: &Path, seq: u64, holder: &str, sock
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
                                 let msg = String::from_utf8_lossy(&buf[..n]);
-                                tracing::warn!(holder = %h, "nbdkit: {}", msg.trim());
+                                tracing::warn!(chains = %h, "nbdkit: {}", msg.trim());
                             }
                         }
                     }
                 });
             }
-            return Ok(NbdProc { child, socket: socket.to_path_buf(), dir: dir.to_path_buf(), holder: holder.into() });
+            return Ok(NbdProc { child, socket: socket.to_path_buf(), pins, control });
         }
         if let Ok(Some(status)) = child.try_wait() {
             let mut msg = String::new();
@@ -195,15 +326,15 @@ pub async fn spawn_nbdkit(cfg: &Config, dir: &Path, seq: u64, holder: &str, sock
                 let _ = tokio::time::timeout(Duration::from_secs(1), err.read_to_end(&mut buf)).await;
                 msg = String::from_utf8_lossy(&buf).trim().to_string();
             }
-            unpin(cfg, dir, holder).await;
+            unpin_all(cfg, &pins).await;
             let detail = if msg.is_empty() { String::new() } else { format!(": {msg}") };
-            return Err(ApiError::source(format!("nbdkit exited ({status}) for {}{detail}", dir.display())));
+            return Err(ApiError::source(format!("nbdkit exited ({status}) for {label}{detail}")));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     kill_bounded(&mut child).await;
-    unpin(cfg, dir, holder).await;
-    Err(ApiError::source(format!("nbdkit did not become ready for {}", dir.display())))
+    unpin_all(cfg, &pins).await;
+    Err(ApiError::source(format!("nbdkit did not become ready for {label}")))
 }
 
 impl NbdProc {
@@ -215,9 +346,37 @@ impl NbdProc {
                 kill_bounded(&mut self.child).await;
             }
         }
-        unpin(cfg, &self.dir, &self.holder).await;
+        unpin_all(cfg, &self.pins).await;
         let _ = std::fs::remove_file(&self.socket);
         let _ = std::fs::remove_file(self.socket.with_extension("pid"));
+        if let Some(c) = &self.control {
+            let _ = std::fs::remove_file(c);
+        }
+    }
+}
+
+/// 在会话的控制口上执行一条命令，返回 `ok` 后面的内容
+pub async fn control(socket: &Path, line: &str, timeout: Duration) -> Result<String, String> {
+    let talk = async {
+        let mut s = UnixStream::connect(socket).await?;
+        s.write_all(format!("{line}\n").as_bytes()).await?;
+        let mut answer = String::new();
+        BufReader::new(s).read_line(&mut answer).await?;
+        Ok::<_, std::io::Error>(answer)
+    };
+    match tokio::time::timeout(timeout, talk).await {
+        Ok(Ok(a)) => parse_answer(&a),
+        Ok(Err(e)) => Err(format!("control socket: {e}")),
+        Err(_) => Err(format!("no answer on the control socket after {}s", timeout.as_secs())),
+    }
+}
+
+fn parse_answer(answer: &str) -> Result<String, String> {
+    let a = answer.trim_end();
+    match a.split_once(' ').unwrap_or((a, "")) {
+        ("ok", rest) => Ok(rest.to_string()),
+        ("error", rest) => Err(rest.to_string()),
+        _ => Err(format!("unexpected answer '{a}'")),
     }
 }
 
@@ -350,6 +509,41 @@ mod tests {
         assert_eq!(s.midpoint(20, 31), Some(30));
         assert_eq!(s.midpoint(2, 8), Some(5));
         assert_eq!(s.midpoint(5, 6), None);
+    }
+
+    #[test]
+    fn control_answers() {
+        assert_eq!(parse_answer("ok\n"), Ok(String::new()));
+        assert_eq!(parse_answer("ok 4\n"), Ok("4".into()));
+        assert_eq!(parse_answer("error no such point\n"), Err("no such point".into()));
+        assert!(parse_answer("").is_err());
+    }
+
+    #[test]
+    fn sync_points_common_to_all_chains() {
+        let v = |ids: &[(u64, u64)]| {
+            let rows: Vec<_> = ids.iter().map(|(i, t)| serde_json::json!({"id": i, "seq": 1, "time": t})).collect();
+            serde_json::json!({ "sync_points": rows })
+        };
+        let a = v(&[(3, 30), (1, 10), (2, 20)]);
+        assert_eq!(common_syncs(std::slice::from_ref(&a)), vec![(1, 10), (2, 20), (3, 30)]);
+        assert_eq!(common_syncs(&[a, v(&[(3, 31), (1, 11)])]), vec![(1, 10), (3, 30)]);
+        assert!(common_syncs(&[]).is_empty());
+    }
+
+    #[test]
+    fn changes_output() {
+        let c: ChangesOut = serde_json::from_str(
+            r#"{"truncated":false,"clusters":[{"first_seq":1,"last_seq":2,"first_time":10,"last_time":20,
+                "count":2,"exact":true,"point_seq":4,"point_time":40,"idle":true}]}"#,
+        )
+        .unwrap();
+        assert_eq!((c.clusters[0].point_seq, c.changes.len()), (4, 0));
+        let c: ChangesOut = serde_json::from_str(
+            r#"{"truncated":true,"changes":[{"seq":7,"time":1,"offset":0,"length":512,"exact":true}]}"#,
+        )
+        .unwrap();
+        assert!(c.truncated && c.changes[0].seq == 7);
     }
 
     #[test]

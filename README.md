@@ -18,7 +18,7 @@
 ```
 调用方 ──Unix 套接字──► scrutatord ──stdio──► scrutator-worker ──► libguestfs appliance
                           │                                         │
-                          ├─ cdplog points/resolve/unpin            └─ NBD ◄── nbdkit + nbdkit-cdplog-plugin（只读视图，钉住点）
+                          ├─ cdplog points/resolve/changes/unpin    └─ NBD ◄── nbdkit + nbdkit-cdplog-plugin（只读视图，钉住点）
                           └─ 下载：命名管道 ◄── guestfs download / tar-out
 浏览器 ──TCP（可选）──► /dl/<一次性令牌>
 ```
@@ -48,29 +48,29 @@ curl -s --unix-socket $S -H 'X-Scrutator-Actor: me' http://x/v1/sessions \
 curl -s --unix-socket $S http://x/v1/sessions/<id>/list -d '{"fs":"/dev/sda2","dir":"/etc"}'
 ```
 
-## 状态（v0.1，2026-12-11）
+## 状态（v0.1，2026-12-16）
 
-**未编译、未测试**（开发机不编译）。待在流水线和测试机上验证。
+编译、静态检查和单元测试由流水线 PIPE-FS-SCRUTATOR-CI 做。12-11 在真 libguestfs、nbdkit、cdplog 上跑通过打开、浏览、下载和重启式换点（见 ferrostack `docs/vm-cdp-file-restore-v1-report.md`）。**快速换点、按块查历史、多盘二分、对比、查找（12-16）还没有在真环境里跑过。**
 
 已写：
 
 - 会话：打开、关闭、空闲 30 分钟与最长 8 小时自动关闭、每台主机限额、守护进程重启后撤销遗留钉住点并清理工作目录。
 - 盘的来源：CDP 链（`cdplog resolve` 解析时间点、nbdkit 导出只读视图并钉住）、镜像文件、外部 NBD。
-- 换时间点：先在新位置起 nbdkit（先钉新点），再关旧工作进程与旧 nbdkit，再起新工作进程。即"换点重启 appliance"的做法。
+- 换时间点：appliance 不重启（工作进程卸载并停用卷组，nbdkit 经控制口把全部 CDP 盘一起换过去并丢弃写吸收层，再重新识别分区和卷组）；任何一步失败退回"重启 appliance"的做法，原因在会话的 `last_seek` 里。配置 `fast_seek` 可以关掉。
 - 识别操作系统、文件系统；挂载时允许日志重放（写进覆盖层），失败时退回不重放挂载并标明。
 - 列目录（分页、目录在前）、属性、预览、校验和。
 - 下载：一次性令牌；单文件原样、一个目录由 appliance 打 tar（可 gzip）、多个文件由守护进程拼 tar（ustar + PAX）；中途出错中断连接。
 - 文件内容直接流出（`/content`），供调用方写回虚拟机。
-- 文件历史二分：存在、大小、SHA-256、包含文字四种条件；只支持一块 CDP 盘。
+- 文件历史二分：存在、大小、SHA-256、包含文字四种条件；多块 CDP 盘时按时间或共有的同步点推进。
+- 按块查历史（ext、XFS）、两个时间点的目录对比、按名字查找，都是后台任务，深度和条目数有上限。
 - 审计事件写 JSONL。
 
 尚未做（对应设计与 Cairn 待办）：
 
-- 不重启 appliance 的快速换点、视图内移动、写吸收层上限（等原型验证 V1 与引擎 E5、E6）。当前覆盖层由 libguestfs 管理，没有大小上限。
-- 吸附（空闲间隙、应用一致点）、活动摘要时间轴、按块查文件变化（引擎 E2、E3、E7）。
-- 两点对比、按名字查找。
-- 加密卷（LUKS、BitLocker）、NTFS 块映射。
+- 接口里的吸附（空闲间隙、应用一致点）和活动摘要时间轴：引擎已有（`cdplog resolve --snap`、`cdplog activity`），这里还没接。
+- 加密卷（LUKS、BitLocker）、NTFS 和 Btrfs 的块映射。
 - 下载监听没有 TLS，只应开在管理网络上，或由调用方转发。
+- 按块查历史用 libguestfs 的 `debug sh` 在 appliance 里执行 `filefrag`、`dmsetup`、`debugfs`、`xfs_db`，固定 appliance 里要有这些工具。
 - 单元测试只覆盖纯逻辑（协议编解码、可选点与二分取点、tar 头、配置默认值、会话参数检查）；没有对真 libguestfs、nbdkit、cdplog 的集成测试。
 
 ## 与 cdp 仓的接口
@@ -78,6 +78,8 @@ curl -s --unix-socket $S http://x/v1/sessions/<id>/list -d '{"fs":"/dev/sda2","d
 scrutator 不链接 libcdplog，只调用 `cdplog` 命令行和 nbdkit 插件：
 
 - `cdplog points <dir> --json`、`cdplog resolve <dir> [--seq|--time|--sync] --json`、`cdplog unpin <dir> <holder>`；
-- `nbdkit -r <plugin> dir=<dir> point=seq:<n> holder=<name>`。
+- `cdplog changes <dir> --from --to --ranges <文件> --limit [--cluster --gap] --json`；
+- 快速换点：`nbdkit <plugin> scratch=<dir> scratch-max=<n>M control=<sock> export=d<i> dir=<dir> point=seq:<n> holder=<name> ...`，控制口命令 `seek`、`prepare`；需要 cdp 仓 12-16 之后的插件，旧插件不认识 `export=`，要把 `fast_seek` 关掉；
+- 关掉快速换点时：`nbdkit -r <plugin> dir=<dir> point=seq:<n> holder=<name>`。
 
 这些输出或参数有变化时两边要一起改。

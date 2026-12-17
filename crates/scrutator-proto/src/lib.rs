@@ -90,6 +90,9 @@ pub enum Drive {
         socket: String,
         #[serde(default)]
         export: String,
+        /// 可写加入：写由导出那一侧的写吸收层接住，会话里才能不重启就换时间点
+        #[serde(default)]
+        writable: bool,
     },
     /// 本机的镜像文件
     File {
@@ -131,6 +134,12 @@ pub enum Op {
     /// 把目录打成 tar 写到 `out`
     TarOut { fs: GuestBytes, dir: GuestBytes, out: String, #[serde(default)] compress: Option<String> },
     Checksum { fs: GuestBytes, path: GuestBytes, kind: String },
+    /// 换时间点之前：卸载全部文件系统、停用卷组、把缓存写完
+    Suspend,
+    /// 换时间点之后：丢掉缓存、重读分区表、重新扫描卷组和文件系统，应答是 [`ResumeResult`]
+    Resume,
+    /// 文件内容、inode 和父目录占用的整盘范围，应答是 [`BlocksResult`]
+    Blocks { fs: GuestBytes, path: GuestBytes },
     Shutdown,
     Cancel,
 }
@@ -205,6 +214,30 @@ pub struct FsInfo {
 pub struct LaunchResult {
     pub os: Vec<OsInfo>,
     pub filesystems: Vec<FsInfo>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ResumeResult {
+    /// 文件系统的组成没有变时不重新识别操作系统，为 None
+    pub os: Option<Vec<OsInfo>>,
+    pub filesystems: Vec<FsInfo>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlockRange {
+    /// 第几块盘（按 launch 时的顺序）
+    pub drive: usize,
+    pub offset: u64,
+    pub length: u64,
+    /// `data`、`inode`、`dir`
+    pub kind: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BlocksResult {
+    pub ranges: Vec<BlockRange>,
+    /// 取不到的部分（如 inode 的位置），原样给用户看
+    pub notes: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -318,12 +351,16 @@ mod tests {
         assert!(matches!(back.op, Op::Mount { .. }));
         let c: Request = serde_json::from_str("{\"id\":0,\"op\":\"cancel\"}").unwrap();
         assert!(matches!(c.op, Op::Cancel));
+        let s = serde_json::to_string(&Request { id: 2, op: Op::Suspend }).unwrap();
+        assert_eq!(s, "{\"id\":2,\"op\":\"suspend\"}");
         let l: Request = serde_json::from_str(
             "{\"id\":1,\"op\":\"launch\",\"drives\":[{\"kind\":\"nbd\",\"socket\":\"/run/x\"}]}",
         )
         .unwrap();
         match l.op {
-            Op::Launch(req) => assert!(matches!(&req.drives[0], Drive::Nbd { export, .. } if export.is_empty())),
+            Op::Launch(req) => {
+                assert!(matches!(&req.drives[0], Drive::Nbd { export, writable: false, .. } if export.is_empty()))
+            }
             _ => panic!(),
         }
     }

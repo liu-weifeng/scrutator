@@ -83,6 +83,19 @@ extern "C" {
         mountpoint: *const c_char,
     ) -> c_int;
     fn guestfs_umount_all(g: *mut guestfs_h) -> c_int;
+    fn guestfs_sync(g: *mut guestfs_h) -> c_int;
+    fn guestfs_drop_caches(g: *mut guestfs_h, what: c_int) -> c_int;
+    fn guestfs_list_devices(g: *mut guestfs_h) -> *mut *mut c_char;
+    fn guestfs_list_md_devices(g: *mut guestfs_h) -> *mut *mut c_char;
+    fn guestfs_list_ldm_volumes(g: *mut guestfs_h) -> *mut *mut c_char;
+    fn guestfs_vgs(g: *mut guestfs_h) -> *mut *mut c_char;
+    fn guestfs_vg_activate_all(g: *mut guestfs_h, activate: c_int) -> c_int;
+    fn guestfs_lvm_scan(g: *mut guestfs_h, activate: c_int) -> c_int;
+    fn guestfs_blockdev_flushbufs(g: *mut guestfs_h, device: *const c_char) -> c_int;
+    fn guestfs_blockdev_rereadpt(g: *mut guestfs_h, device: *const c_char) -> c_int;
+    fn guestfs_device_index(g: *mut guestfs_h, device: *const c_char) -> c_int;
+    fn guestfs_realpath(g: *mut guestfs_h, path: *const c_char) -> *mut c_char;
+    fn guestfs_debug(g: *mut guestfs_h, subcmd: *const c_char, extraargs: *const *const c_char) -> *mut c_char;
     fn guestfs_readdir(g: *mut guestfs_h, dir: *const c_char) -> *mut DirentList;
     fn guestfs_free_dirent_list(l: *mut DirentList);
     fn guestfs_lstatns(g: *mut guestfs_h, path: *const c_char) -> *mut Statns;
@@ -280,14 +293,15 @@ impl Handle {
         self.check(unsafe { guestfs_set_backend(self.g, b.as_ptr()) })
     }
 
-    /// 只读加入一个 NBD 导出。只读盘由 libguestfs 叠一层临时覆盖层，
-    /// 挂载时文件系统重放日志的写只进覆盖层。
-    pub fn add_drive_nbd_ro(&self, socket: &str, export: &str) -> Result<()> {
+    /// 加入一个 NBD 导出。只读盘由 libguestfs 叠一层临时覆盖层，
+    /// 挂载时文件系统重放日志的写只进覆盖层；可写盘的写直接发给导出那一侧。
+    pub fn add_drive_nbd(&self, socket: &str, export: &str, writable: bool) -> Result<()> {
         let name = cstring(export.as_bytes())?;
         let server = cstring(format!("unix:{socket}").as_bytes())?;
         let fmt = cstring(b"raw")?;
         let proto = cstring(b"nbd")?;
-        self.check(unsafe { scr_add_drive(self.g, name.as_ptr(), fmt.as_ptr(), proto.as_ptr(), server.as_ptr(), 1) })
+        let ro = c_int::from(!writable);
+        self.check(unsafe { scr_add_drive(self.g, name.as_ptr(), fmt.as_ptr(), proto.as_ptr(), server.as_ptr(), ro) })
     }
 
     /// 只读加入一个镜像文件。`format` 不给时由 libguestfs 探测（不建议用于不可信镜像）。
@@ -390,6 +404,77 @@ impl Handle {
 
     pub fn umount_all(&self) -> Result<()> {
         self.check(unsafe { guestfs_umount_all(self.g) })
+    }
+
+    pub fn sync(&self) -> Result<()> {
+        self.check(unsafe { guestfs_sync(self.g) })
+    }
+
+    /// 丢掉 appliance 的页缓存、目录项和 inode 缓存
+    pub fn drop_caches(&self) -> Result<()> {
+        self.check(unsafe { guestfs_drop_caches(self.g, 3) })
+    }
+
+    /// 加入的整块盘，不含 appliance 自己的
+    pub fn list_devices(&self) -> Result<Vec<Vec<u8>>> {
+        self.strings(unsafe { guestfs_list_devices(self.g) })
+    }
+
+    pub fn list_md_devices(&self) -> Result<Vec<Vec<u8>>> {
+        self.strings(unsafe { guestfs_list_md_devices(self.g) })
+    }
+
+    /// Windows 动态卷；appliance 不支持时报错
+    pub fn list_ldm_volumes(&self) -> Result<Vec<Vec<u8>>> {
+        self.strings(unsafe { guestfs_list_ldm_volumes(self.g) })
+    }
+
+    pub fn vgs(&self) -> Result<Vec<Vec<u8>>> {
+        self.strings(unsafe { guestfs_vgs(self.g) })
+    }
+
+    pub fn vg_activate_all(&self, on: bool) -> Result<()> {
+        self.check(unsafe { guestfs_vg_activate_all(self.g, c_int::from(on)) })
+    }
+
+    /// 重新扫描 LVM 的物理卷，不激活
+    pub fn lvm_scan(&self) -> Result<()> {
+        self.check(unsafe { guestfs_lvm_scan(self.g, 0) })
+    }
+
+    pub fn blockdev_flushbufs(&self, dev: &[u8]) -> Result<()> {
+        let d = cstring(dev)?;
+        self.check(unsafe { guestfs_blockdev_flushbufs(self.g, d.as_ptr()) })
+    }
+
+    pub fn blockdev_rereadpt(&self, dev: &[u8]) -> Result<()> {
+        let d = cstring(dev)?;
+        self.check(unsafe { guestfs_blockdev_rereadpt(self.g, d.as_ptr()) })
+    }
+
+    /// 整块盘是第几块（按加入的顺序）
+    pub fn device_index(&self, dev: &[u8]) -> Result<usize> {
+        let d = cstring(dev)?;
+        let r = unsafe { guestfs_device_index(self.g, d.as_ptr()) };
+        if r < 0 {
+            Err(self.err())
+        } else {
+            Ok(r as usize)
+        }
+    }
+
+    /// 展开全部符号链接后的路径，始终在客户机的根之内
+    pub fn realpath(&self, path: &[u8]) -> Result<Vec<u8>> {
+        self.root_string(guestfs_realpath, path)
+    }
+
+    /// 在 appliance 里（不是客户机的根里）执行一段 shell。没有对应 API 的查询才用它，
+    /// 拼进来的客户机字节必须先加引号。
+    pub fn appliance_sh(&self, script: &[u8]) -> Result<Vec<u8>> {
+        let sub = cstring(b"sh")?;
+        let s = cstring(script)?;
+        let args = [s.as_ptr(), ptr::null()];
+        self.string(unsafe { guestfs_debug(self.g, sub.as_ptr(), args.as_ptr()) })
     }
 
     pub fn readdir(&self, dir: &[u8]) -> Result<Vec<DirEnt>> {

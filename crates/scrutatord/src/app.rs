@@ -106,6 +106,7 @@ impl App {
                 gen: 0,
                 job: None,
                 mounted: None,
+                last_seek: None,
             }),
             rt: Arc::new(AsyncMutex::new(Runtime::default())),
             canceller: std::sync::Mutex::new(None),

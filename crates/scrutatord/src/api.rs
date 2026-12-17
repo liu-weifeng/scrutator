@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use crate::app::{App, OpenReq};
 use crate::download::{self, DownloadReq, Plan, Token};
 use crate::error::{ApiError, ApiResult};
-use crate::jobs::{self, BisectReq};
+use crate::jobs::{self, BisectReq, DiffReq, FindReq, HistoryReq, JobReq};
 use crate::session::{now_s, SessState, Session};
 use crate::source::{self, DiskSpec, PointReq};
 
@@ -50,6 +50,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/sessions/{id}/content", post(content))
         .route("/v1/sessions/{id}/downloads", post(create_download))
         .route("/v1/sessions/{id}/bisect", post(bisect))
+        .route("/v1/sessions/{id}/history", post(history))
+        .route("/v1/sessions/{id}/diff", post(diff))
+        .route("/v1/sessions/{id}/find", post(find))
         .route("/v1/jobs/{id}", get(get_job).delete(cancel_job))
         .merge(download_router())
         .with_state(app)
@@ -65,8 +68,8 @@ async fn version() -> Json<Value> {
         "name": "scrutator",
         "version": env!("CARGO_PKG_VERSION"),
         "api": 1,
-        "features": ["cdp", "image", "nbd", "browse", "download", "bisect"],
-        "not_yet": ["fast_seek", "snap", "activity", "changes", "diff", "find"],
+        "features": ["cdp", "image", "nbd", "browse", "download", "bisect", "fast_seek", "history", "diff", "find"],
+        "not_yet": ["snap", "activity"],
     }))
 }
 
@@ -320,13 +323,32 @@ async fn fetch_download(State(app): S, Path(token): Path<String>) -> ApiResult<R
     download::respond(app.clone(), s, tok).await
 }
 
-async fn bisect(State(app): S, h: HeaderMap, Path(id): Path<String>, Json(b): Json<BisectReq>) -> ApiResult<Json<Value>> {
-    let s = session(&app, &id)?;
+async fn start_job(app: Arc<App>, h: &HeaderMap, id: &str, req: JobReq) -> ApiResult<Json<Value>> {
+    let s = session(&app, id)?;
     s.check_free()?;
-    app.tokens.drop_session(&id);
-    let job = jobs::start_bisect(app.clone(), s, b, actor(&h)).await?;
+    // 这两种会换时间点，之前给出的下载令牌不再对应原来的内容
+    if matches!(req, JobReq::Bisect(_) | JobReq::Diff(_)) {
+        app.tokens.drop_session(id);
+    }
+    let job = jobs::start(app.clone(), s, req, actor(h)).await?;
     let v = job.view.lock().unwrap_or_else(|e| e.into_inner()).clone();
     Ok(Json(serde_json::to_value(v).unwrap_or_default()))
+}
+
+async fn bisect(State(app): S, h: HeaderMap, Path(id): Path<String>, Json(b): Json<BisectReq>) -> ApiResult<Json<Value>> {
+    start_job(app, &h, &id, JobReq::Bisect(b)).await
+}
+
+async fn history(State(app): S, h: HeaderMap, Path(id): Path<String>, Json(b): Json<HistoryReq>) -> ApiResult<Json<Value>> {
+    start_job(app, &h, &id, JobReq::History(b)).await
+}
+
+async fn diff(State(app): S, h: HeaderMap, Path(id): Path<String>, Json(b): Json<DiffReq>) -> ApiResult<Json<Value>> {
+    start_job(app, &h, &id, JobReq::Diff(b)).await
+}
+
+async fn find(State(app): S, h: HeaderMap, Path(id): Path<String>, Json(b): Json<FindReq>) -> ApiResult<Json<Value>> {
+    start_job(app, &h, &id, JobReq::Find(b)).await
 }
 
 async fn get_job(State(app): S, Path(id): Path<String>) -> ApiResult<Json<Value>> {

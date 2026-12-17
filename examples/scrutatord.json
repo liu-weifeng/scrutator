@@ -15,6 +15,8 @@
   "max_lifetime_s": 28800,
   "launch_timeout_s": 300,
   "op_timeout_s": 120,
+  "fast_seek": true,
+  "scratch_max_mb": 2048,
   "holder_prefix": "scrutator",
   "appliance": { "memsize_mb": 1024, "smp": 2, "backend": "direct", "path": null },
   "scope": { "enabled": true, "memory_max_mb": 1536, "cpu_quota_percent": 200, "slice": "virt.slice" }

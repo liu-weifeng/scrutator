@@ -86,6 +86,12 @@ pub struct Config {
     pub op_timeout_s: u64,
     /// `cdplog` 子命令（points / resolve / unpin）的超时上限
     pub cdplog_timeout_s: u64,
+    /// `cdplog changes` 的超时上限：它要扫记录日志，比别的慢
+    pub cdplog_scan_timeout_s: u64,
+    /// 换时间点时不重启 appliance。关掉后每次换点都重启，盘只读加入
+    pub fast_seek: bool,
+    /// 每块 CDP 盘的写吸收层上限（只在 fast_seek 打开时有效）
+    pub scratch_max_mb: u64,
     /// 调用方没给持有者名前缀时用它
     pub holder_prefix: String,
     pub appliance: Appliance,
@@ -112,6 +118,9 @@ impl Default for Config {
             launch_timeout_s: 300,
             op_timeout_s: 120,
             cdplog_timeout_s: 30,
+            cdplog_scan_timeout_s: 600,
+            fast_seek: true,
+            scratch_max_mb: 2048,
             holder_prefix: "scrutator".into(),
             appliance: Appliance::default(),
             scope: Scope::default(),

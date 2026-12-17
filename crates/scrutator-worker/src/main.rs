@@ -4,6 +4,8 @@
 //! 读标准输入的线程单独处理 `cancel`，在执行线程忙的时候打断它。标准输入关闭即退出。
 //! 日志写标准错误。
 
+mod blocks;
+
 use std::io::{BufRead, Write};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -12,8 +14,9 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use scrutator_guestfs::{Canceller, DirEnt, Handle, ScrStat};
 use scrutator_proto::{
-    ftype_of_dirent, ftype_of_mode, ChecksumResult, Drive, Entry, FsInfo, GuestBytes, LaunchReq, LaunchResult,
-    ListResult, MountResult, Op, OsInfo, Outcome, ReadResult, Request, Response, Stat, StatResult, WorkerError,
+    ftype_of_dirent, ftype_of_mode, BlockRange, BlocksResult, ChecksumResult, Drive, Entry, FsInfo, GuestBytes,
+    LaunchReq, LaunchResult, ListResult, MountResult, Op, OsInfo, Outcome, ReadResult, Request, Response, ResumeResult,
+    Stat, StatResult, WorkerError,
 };
 
 /// 单次读取的上限（libguestfs 协议消息上限约 4 MiB，留余量）
@@ -84,6 +87,50 @@ fn sort_entries(v: &mut [DirEnt]) {
     v.sort_by(|a, b| (a.ftyp != b'd', &a.name).cmp(&(b.ftyp != b'd', &b.name)));
 }
 
+/// 识别操作系统。识别失败不算错：没有可识别的操作系统时仍可按文件系统浏览
+fn scan_os(g: &Handle) -> Vec<OsInfo> {
+    let s = |r: scrutator_guestfs::Result<Vec<u8>>| {
+        r.map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()
+    };
+    let mut out = Vec::new();
+    for root in g.inspect_os().unwrap_or_default() {
+        let (major, minor) = g.inspect_get_version(&root).unwrap_or((0, 0));
+        out.push(OsInfo {
+            os_type: s(g.inspect_get_type(&root)),
+            distro: s(g.inspect_get_distro(&root)),
+            product: s(g.inspect_get_product_name(&root)),
+            hostname: s(g.inspect_get_hostname(&root)),
+            major,
+            minor,
+            mountpoints: g
+                .inspect_get_mountpoints(&root)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(m, d)| (GuestBytes(m), GuestBytes(d)))
+                .collect(),
+            drive_letters: g
+                .inspect_get_drive_mappings(&root)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(l, d)| (String::from_utf8_lossy(&l).into_owned(), GuestBytes(d)))
+                .collect(),
+            root: GuestBytes(root),
+        });
+    }
+    out
+}
+
+/// 加入的盘上有没有不重启就拆不干净的卷
+fn unsupported_for_seek(g: &Handle) -> Option<&'static str> {
+    if g.list_md_devices().map(|v| !v.is_empty()).unwrap_or(false) {
+        return Some("software RAID");
+    }
+    if g.list_ldm_volumes().map(|v| !v.is_empty()).unwrap_or(false) {
+        return Some("Windows dynamic disks");
+    }
+    None
+}
+
 struct State {
     g: Option<Handle>,
     canceller: Arc<Mutex<Option<Canceller>>>,
@@ -124,7 +171,9 @@ impl State {
         }
         for d in &req.drives {
             match d {
-                Drive::Nbd { socket, export } => g.add_drive_nbd_ro(socket, export).map_err(gerr)?,
+                Drive::Nbd { socket, export, writable } => {
+                    g.add_drive_nbd(socket, export, *writable).map_err(gerr)?
+                }
                 Drive::File { path, format } => g.add_drive_file_ro(path, format.as_deref()).map_err(gerr)?,
             }
         }
@@ -135,43 +184,31 @@ impl State {
             return Err(gerr(e));
         }
 
-        let mut result = LaunchResult::default();
-        // 识别失败不算错：没有可识别的操作系统时仍可按文件系统浏览
-        let roots = g.inspect_os().unwrap_or_default();
-        for root in roots {
-            let s = |r: scrutator_guestfs::Result<Vec<u8>>| r.map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default();
-            let (major, minor) = g.inspect_get_version(&root).unwrap_or((0, 0));
-            let os = OsInfo {
-                os_type: s(g.inspect_get_type(&root)),
-                distro: s(g.inspect_get_distro(&root)),
-                product: s(g.inspect_get_product_name(&root)),
-                hostname: s(g.inspect_get_hostname(&root)),
-                major,
-                minor,
-                mountpoints: g
-                    .inspect_get_mountpoints(&root)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(m, d)| (GuestBytes(m), GuestBytes(d)))
-                    .collect(),
-                drive_letters: g
-                    .inspect_get_drive_mappings(&root)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(l, d)| (String::from_utf8_lossy(&l).into_owned(), GuestBytes(d)))
-                    .collect(),
-                root: GuestBytes(root),
-            };
-            result.os.push(os);
-        }
+        let filesystems = match self.scan_filesystems(&g) {
+            Ok(v) => v,
+            Err(e) => {
+                // 句柄马上要关，先撤掉 canceller
+                *self.canceller.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return Err(e);
+            }
+        };
+        let result = LaunchResult { os: scan_os(&g), filesystems };
+        self.g = Some(g);
+        json(result)
+    }
+
+    fn scan_filesystems(&mut self, g: &Handle) -> Result<Vec<FsInfo>, WorkerError> {
+        let mut out = Vec::new();
+        let mut types = Vec::new();
         for (dev, t) in g.list_filesystems().map_err(gerr)? {
             let fstype = String::from_utf8_lossy(&t).into_owned();
             let encrypted = fstype == "crypto_LUKS" || fstype == "BitLocker";
             let label = g.vfs_label(&dev).ok().filter(|l| !l.is_empty()).map(GuestBytes);
-            let uuid = g.vfs_uuid(&dev).ok().filter(|u| !u.is_empty()).map(|u| String::from_utf8_lossy(&u).into_owned());
+            let uuid =
+                g.vfs_uuid(&dev).ok().filter(|u| !u.is_empty()).map(|u| String::from_utf8_lossy(&u).into_owned());
             let size = g.blockdev_getsize64(&dev).ok();
-            self.fstypes.push((dev.clone(), fstype.clone()));
-            result.filesystems.push(FsInfo {
+            types.push((dev.clone(), fstype.clone()));
+            out.push(FsInfo {
                 device: GuestBytes(dev),
                 browsable: browsable(&fstype) && !encrypted,
                 fstype,
@@ -181,8 +218,126 @@ impl State {
                 encrypted,
             });
         }
+        self.fstypes = types;
+        Ok(out)
+    }
+
+    /// 换时间点之前：appliance 不再持有盘上的任何东西，也没有没写完的脏数据
+    fn suspend(&mut self) -> OpResult {
+        let g = self.g.as_ref().ok_or_else(|| werr("not_launched", "launch first"))?;
+        if let Some(what) = unsupported_for_seek(g) {
+            return Err(werr("unsupported", format!("{what} cannot be switched in place")));
+        }
+        self.mounted = None;
+        self.dir_cache = None;
+        g.umount_all().map_err(gerr)?;
+        if !g.vgs().map_err(gerr)?.is_empty() {
+            g.vg_activate_all(false).map_err(gerr)?;
+        }
+        g.sync().map_err(gerr)?;
+        for dev in g.list_devices().map_err(gerr)? {
+            g.blockdev_flushbufs(&dev).map_err(gerr)?;
+        }
+        json(serde_json::json!({}))
+    }
+
+    /// 换时间点之后：盘的内容已经换了，把读过的都丢掉，从分区表开始重新认一遍
+    fn resume(&mut self) -> OpResult {
+        let g = self.g.take().ok_or_else(|| werr("not_launched", "launch first"))?;
+        let before = std::mem::take(&mut self.fstypes);
+        let r = self.rescan(&g, &before);
+        // 放回去之后才能返回错误：句柄还要用来关闭 appliance
         self.g = Some(g);
-        json(result)
+        json(r?)
+    }
+
+    fn rescan(&mut self, g: &Handle, before: &[(Vec<u8>, String)]) -> Result<ResumeResult, WorkerError> {
+        let devs = g.list_devices().map_err(gerr)?;
+        for dev in &devs {
+            g.blockdev_flushbufs(dev).map_err(gerr)?;
+        }
+        g.drop_caches().map_err(gerr)?;
+        for dev in &devs {
+            g.blockdev_rereadpt(dev).map_err(gerr)?;
+        }
+        g.lvm_scan().map_err(gerr)?;
+        if !g.vgs().map_err(gerr)?.is_empty() {
+            g.vg_activate_all(true).map_err(gerr)?;
+        }
+        if let Some(what) = unsupported_for_seek(g) {
+            return Err(werr("unsupported", format!("{what} cannot be switched in place")));
+        }
+        let filesystems = self.scan_filesystems(g)?;
+        let os = if self.fstypes == before { None } else { Some(scan_os(g)) };
+        Ok(ResumeResult { os, filesystems })
+    }
+
+    fn blocks(&mut self, fs: &[u8], path: &[u8]) -> OpResult {
+        self.ensure_mounted(fs)?;
+        let fstype = self.fstypes.iter().find(|(d, _)| d == fs).map(|(_, t)| t.clone()).unwrap_or_default();
+        let ext = matches!(fstype.as_str(), "ext2" | "ext3" | "ext4");
+        if !ext && fstype != "xfs" {
+            return Err(werr("unsupported", format!("block history is not available on {fstype}")));
+        }
+        let g = self.g()?;
+        // 展开符号链接：下面的命令不在客户机的根里执行，路径里不能再有链接
+        let path = g.realpath(path).map_err(gerr)?;
+        let ino = g.lstatns(&path).map_err(gerr)?.ino;
+        let sh = |parts: &[&[u8]]| -> Result<String, WorkerError> {
+            g.appliance_sh(&parts.concat()).map(|v| String::from_utf8_lossy(&v).into_owned()).map_err(gerr)
+        };
+        let device = blocks::quote(fs);
+        let layout = blocks::Layout::parse(&sh(&[blocks::LAYOUT_SCRIPT.as_bytes()])?);
+        // stat 给的是十六进制
+        let rdev = sh(&[b"stat -L -c '%t %T' ", &device])?;
+        let mut w = rdev.split_whitespace().map(|x| u32::from_str_radix(x, 16).ok());
+        let dev = match (w.next().flatten(), w.next().flatten()) {
+            (Some(a), Some(b)) => format!("{a}:{b}"),
+            _ => return Err(werr("guestfs", format!("unexpected device number '{}'", rdev.trim()))),
+        };
+        // 经描述符打开，文件名不会出现在输出里
+        let extents = |p: &[u8]| -> Result<Vec<(u64, u64)>, WorkerError> {
+            let mut host = b"/sysroot".to_vec();
+            host.extend_from_slice(p);
+            let name = blocks::quote(&host);
+            sh(&[b"filefrag -e -b512 /proc/self/fd/3 3<", &name]).map(|t| blocks::parse_filefrag(&t))
+        };
+
+        let mut notes = Vec::new();
+        let mut found: Vec<(&str, u64, u64)> = extents(&path)?.into_iter().map(|(a, n)| ("data", a, n)).collect();
+        if found.is_empty() {
+            notes.push("the file has no data blocks of its own here".to_string());
+        }
+        let number = ino.to_string();
+        let inode = if ext {
+            let size = sh(&[b"stat -f -c %S /sysroot"])?.trim().parse::<u64>().unwrap_or(4096) / 512;
+            sh(&[b"debugfs -R 'imap <", number.as_bytes(), b">' ", &device, b" 2>/dev/null"])
+                .map(|t| blocks::parse_imap(&t).map(|b| (b * size, size)))
+        } else {
+            sh(&[b"xfs_db -r -c 'convert ino ", number.as_bytes(), b" daddr' ", &device, b" 2>/dev/null"])
+                .map(|t| blocks::parse_daddr(&t).map(|b| (b, 1)))
+        };
+        match inode {
+            Ok(Some((a, n))) => found.push(("inode", a, n)),
+            _ => notes.push("the position of the inode could not be determined".into()),
+        }
+        let parent = match path.iter().rposition(|c| *c == b'/') {
+            Some(i) if i > 0 => &path[..i],
+            _ => &b"/"[..],
+        };
+        match extents(parent) {
+            Ok(v) if !v.is_empty() => found.extend(v.into_iter().map(|(a, n)| ("dir", a, n))),
+            _ => notes.push("the blocks of the parent directory could not be determined".into()),
+        }
+
+        let mut ranges = Vec::new();
+        for (kind, start, len) in found {
+            for (disk, a, n) in layout.map(&dev, start, len).map_err(|e| werr("unsupported", e))? {
+                let drive = g.device_index(format!("/dev/{disk}").as_bytes()).map_err(gerr)?;
+                ranges.push(BlockRange { drive, offset: a * 512, length: n * 512, kind: kind.into() });
+            }
+        }
+        json(BlocksResult { ranges, notes })
     }
 
     fn ensure_mounted(&mut self, fs: &[u8]) -> Result<(), WorkerError> {
@@ -203,7 +358,7 @@ impl State {
         g.umount_all().map_err(gerr)?;
         self.mounted = None;
         self.dir_cache = None;
-        // 盘是以只读加入的（libguestfs 临时覆盖层，绝不写回原盘）。
+        // 写都进临时的一层（libguestfs 的覆盖层，或者导出那一侧的写吸收层），绝不写回原盘。
         // 先试直接 ro 挂载（干净文件系统零覆盖层写入）；若失败且为日志型文件系统（如 XFS/Btrfs
         // 脏日志禁止直接 ro 挂载），先在覆盖层里 rw 挂载完成日志重放，再卸载并切回 ro；
         // 重放仍失败时退回不重放挂载（no_replay）。
@@ -360,6 +515,9 @@ impl State {
             Op::Download { fs, path, out } => self.download(fs.as_bytes(), path.as_bytes(), &out),
             Op::TarOut { fs, dir, out, compress } => self.tar_out(fs.as_bytes(), dir.as_bytes(), &out, compress.as_deref()),
             Op::Checksum { fs, path, kind } => self.checksum(fs.as_bytes(), path.as_bytes(), &kind),
+            Op::Suspend => self.suspend(),
+            Op::Resume => self.resume(),
+            Op::Blocks { fs, path } => self.blocks(fs.as_bytes(), path.as_bytes()),
             Op::Shutdown => {
                 self.close();
                 json(serde_json::json!({}))
