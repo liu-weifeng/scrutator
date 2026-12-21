@@ -122,14 +122,23 @@ struct OpenBody {
     labels: BTreeMap<String, String>,
     #[serde(default)]
     holder_prefix: Option<String>,
+    #[serde(default)]
+    skip_os_inspect: bool,
 }
 
 async fn open(State(app): S, h: HeaderMap, Json(b): Json<OpenBody>) -> ApiResult<Json<Value>> {
     check_snap(&b.snap)?;
     let actor = actor(&h);
-    let detail = json!({ "disks": b.disks, "point": b.point, "labels": b.labels });
+    let detail = json!({ "disks": b.disks, "point": b.point, "labels": b.labels, "skip_os_inspect": b.skip_os_inspect });
     let sess = app
-        .open(OpenReq { disks: b.disks, point: b.point, labels: b.labels, holder_prefix: b.holder_prefix, actor: actor.clone() })
+        .open(OpenReq {
+            disks: b.disks,
+            point: b.point,
+            labels: b.labels,
+            holder_prefix: b.holder_prefix,
+            actor: actor.clone(),
+            skip_os_inspect: b.skip_os_inspect,
+        })
         .await;
     match sess {
         Ok(s) => {

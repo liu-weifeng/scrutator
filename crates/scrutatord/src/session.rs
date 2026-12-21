@@ -88,6 +88,8 @@ pub struct Session {
     pub labels: BTreeMap<String, String>,
     pub holder_prefix: String,
     pub disks: Vec<DiskSpec>,
+    /// 不做操作系统识别（打开时由调用方指定，换点重启 appliance 时沿用）
+    pub skip_os_inspect: bool,
     /// 工作目录（0700）：nbdkit 套接字、命名管道、libguestfs 临时目录
     pub dir: PathBuf,
     pub meta: std::sync::Mutex<Meta>,
@@ -340,6 +342,7 @@ impl Session {
             tmpdir: Some(tmp.to_string_lossy().into_owned()),
             appliance_path: cfg.appliance.path.clone(),
             backend: cfg.appliance.backend.clone(),
+            skip_os_inspect: self.skip_os_inspect,
         };
         let r = w.call(Op::Launch(req), Some(Duration::from_secs(cfg.launch_timeout_s))).await;
         match r {

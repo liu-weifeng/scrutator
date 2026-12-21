@@ -41,7 +41,7 @@
 | `GET /v1/version` | — | 版本、`features`、`not_yet` |
 | `POST /v1/cdp/points` | `{"dir"}` | `cdplog points --json` 原样：段（首末序号与时间、形态、段内是否任意可选）、active 段、同步点、不精确区间、钉住点 |
 | `POST /v1/cdp/resolve` | `{"dir", "point", "snap"?}` | `{"seq", "time_ns", "snap"}` |
-| `POST /v1/sessions` | `{"disks": [...], "point"?, "snap"?, "labels"?, "holder_prefix"?}` | 会话（见下） |
+| `POST /v1/sessions` | `{"disks": [...], "point"?, "snap"?, "labels"?, "holder_prefix"?, "skip_os_inspect"?}` | 会话（见下） |
 | `GET /v1/sessions` | — | 会话列表 |
 | `GET /v1/sessions/{id}` | — | 会话 |
 | `DELETE /v1/sessions/{id}` | — | `{}` |
@@ -78,6 +78,7 @@
 }
 ```
 
+- `skip_os_inspect` 为真时不做操作系统识别，`os` 为空，换点之后也不做；文件系统列表照常给出。只按文件系统浏览时用它，打开和换点都更快。默认做识别。
 - 同一时刻只挂一个文件系统；`list`、`stat` 等请求会按需切换。
 - `mode` 为 `no_replay` 表示带日志重放的挂载失败、改为不重放挂载，看到的可能是日志提交之前的旧元数据，界面要提示。
 - `last_seek`：最近一次换点用的方式和耗时。`fast` 是 appliance 不重启；`restart` 是重启，`reason` 给出本来可以快速换点却没成的原因。软 RAID、Windows 动态卷、跨扩容点（盘的大小变了）总是重启。

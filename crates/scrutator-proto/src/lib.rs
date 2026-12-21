@@ -117,6 +117,10 @@ pub struct LaunchReq {
     pub appliance_path: Option<String>,
     #[serde(default)]
     pub backend: Option<String>,
+    /// 不做操作系统识别（`inspect_os` 及其后的版本、主机名、挂载点等），结果里 `os` 为空。
+    /// 只按文件系统浏览时用不上这些结果，省下的是打开和换点时的识别时间。
+    #[serde(default)]
+    pub skip_os_inspect: bool,
 }
 
 /// 工作进程能做的事。
@@ -340,6 +344,17 @@ mod tests {
         assert_eq!(back, raw);
         let back: GuestBytes = serde_json::from_str("\"x\"").unwrap();
         assert_eq!(back.0, b"x");
+    }
+
+    #[test]
+    fn launch_skip_os_inspect_defaults_off() {
+        // 旧调用方不带这一项：照常识别
+        let r: Request = serde_json::from_str(r#"{"id":1,"op":"launch","drives":[]}"#).unwrap();
+        let Op::Launch(l) = r.op else { panic!("not launch") };
+        assert!(!l.skip_os_inspect);
+        let r: Request = serde_json::from_str(r#"{"id":1,"op":"launch","drives":[],"skip_os_inspect":true}"#).unwrap();
+        let Op::Launch(l) = r.op else { panic!("not launch") };
+        assert!(l.skip_os_inspect);
     }
 
     #[test]

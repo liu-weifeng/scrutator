@@ -31,6 +31,8 @@ pub struct OpenReq {
     pub labels: BTreeMap<String, String>,
     pub holder_prefix: Option<String>,
     pub actor: String,
+    /// 不做操作系统识别（见 `LaunchReq::skip_os_inspect`）
+    pub skip_os_inspect: bool,
 }
 
 impl App {
@@ -95,6 +97,7 @@ impl App {
             labels: req.labels,
             holder_prefix: prefix,
             disks: req.disks,
+            skip_os_inspect: req.skip_os_inspect,
             dir,
             meta: std::sync::Mutex::new(Meta {
                 last_used: now_s(),
@@ -243,6 +246,7 @@ mod tests {
             labels: BTreeMap::new(),
             holder_prefix: None,
             actor: "test".into(),
+            skip_os_inspect: true,
         };
 
         // 第一次打开失败后，opening 计数必须归零，不能卡死后续打开

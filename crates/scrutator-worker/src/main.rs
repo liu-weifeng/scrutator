@@ -139,6 +139,8 @@ struct State {
     mount_mode: String,
     /// 最近一次 readdir 的结果，翻页时不重读
     dir_cache: Option<(Vec<u8>, Vec<DirEnt>)>,
+    /// 打开时要求不做操作系统识别：换点后也不做
+    skip_os: bool,
 }
 
 impl State {
@@ -192,7 +194,9 @@ impl State {
                 return Err(e);
             }
         };
-        let result = LaunchResult { os: scan_os(&g), filesystems };
+        let os = if req.skip_os_inspect { Vec::new() } else { scan_os(&g) };
+        let result = LaunchResult { os, filesystems };
+        self.skip_os = req.skip_os_inspect;
         self.g = Some(g);
         json(result)
     }
@@ -268,7 +272,7 @@ impl State {
             return Err(werr("unsupported", format!("{what} cannot be switched in place")));
         }
         let filesystems = self.scan_filesystems(g)?;
-        let os = if self.fstypes == before { None } else { Some(scan_os(g)) };
+        let os = if self.skip_os || self.fstypes == before { None } else { Some(scan_os(g)) };
         Ok(ResumeResult { os, filesystems })
     }
 
@@ -575,6 +579,7 @@ fn main() {
         mounted: None,
         mount_mode: String::new(),
         dir_cache: None,
+        skip_os: false,
     };
     let stdout = std::io::stdout();
     for req in rx {
